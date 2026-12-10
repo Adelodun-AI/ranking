@@ -1,0 +1,5 @@
+beautifulsoup4>=4.12,<5
+httpx>=0.27,<1
+pydantic>=2.7,<3
+supabase>=2.5,<3
+pytest>=8,<9
