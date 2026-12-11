@@ -12,12 +12,11 @@ import re
 import signal
 import threading
 import time
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, urljoin, urlparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Mapping, Protocol, Sequence
-from urllib.parse import urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -50,6 +49,7 @@ class SourceConfig(BaseModel):
     name: str
     url: str
     table_selector: str
+    destination_table: str = "scraped_records"
     identity_columns: tuple[str, ...] = Field(min_length=1)
     next_page_selector: str | None = None
     max_pages: int = Field(default=100, ge=1, le=1000)
@@ -61,7 +61,8 @@ class SourceConfig(BaseModel):
     batch_size: int = Field(default=500, ge=1, le=5000)
     missing_runs: int = Field(default=3, ge=1)
     timeout_seconds: float = Field(default=20, gt=0, le=120)
-    poll_seconds: int = Field(default=3600, ge=30)
+    # Fractional hours are allowed; the lower bound preserves the 30-second minimum.
+    poll_hours: float = Field(default=1, ge=1 / 120, le=8760)
 
     @field_validator("url")
     @classmethod
@@ -77,6 +78,13 @@ class SourceConfig(BaseModel):
         if not value.strip():
             raise ValueError("Source name cannot be empty")
         return value.strip()
+
+    @field_validator("destination_table")
+    @classmethod
+    def validate_destination_table(cls, value: str) -> str:
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", value):
+            raise ValueError("destination_table must be a lowercase public table name (letters, digits, underscores)")
+        return value
 
 
 @dataclass(frozen=True)
@@ -205,16 +213,66 @@ class HtmlTableConnector:
                 records.append({key: normalize_cell(cell.get_text(" ", strip=True), numeric=key in self.config.numeric_columns) for key, cell in zip(headers, cells)})
             pages += 1
             next_selector = self.config.next_page_selector or 'a[rel="next"], .pagination .next a, a[aria-label="Next"]'
-            next_link = soup.select_one(next_selector)
-            if not self.config.next_page_selector and next_link is not None:
+            next_links = [link for link in soup.select(next_selector) if link.get("href")]
+            if not self.config.next_page_selector and next_links:
                 raise ExtractionError("Pagination detected but next_page_selector is not configured")
-            next_url = urljoin(str(response.url), str(next_link.get("href"))) if next_link and next_link.get("href") else None
+            next_link = self._choose_next_link(next_links, str(response.url), visited)
+            next_url = urljoin(str(response.url), str(next_link.get("href"))) if next_link else None
             if next_url and pages >= self.config.max_pages:
                 raise ExtractionError("Pagination exceeded configured max_pages")
             url = next_url
         if len(records) < self.config.min_records:
             raise ExtractionError(f"Extraction returned {len(records)} rows; minimum is {self.config.min_records}")
         return Extraction(records, True, pages, etag, last_modified)
+
+    @staticmethod
+    def _choose_next_link(links: Sequence[Any], current_url: str, visited: set[str]) -> Any | None:
+        """Choose the forward page from a selector that may match all page links."""
+        candidates = [
+            (link, urljoin(current_url, str(link.get("href"))))
+            for link in links
+        ]
+        candidates = [(link, target) for link, target in candidates if target not in visited]
+        if not candidates:
+            # A configured selector can match the current/previous page as well as
+            # the next one. Treat that as the end only when no forward link exists.
+            return None
+
+        def is_next(link: Any) -> bool:
+            label = " ".join((
+                str(link.get_text(" ", strip=True)),
+                str(link.get("aria-label", "")),
+                " ".join(link.get("rel", [])) if isinstance(link.get("rel"), list) else str(link.get("rel", "")),
+            )).casefold()
+            return any(token in label for token in ("next", "»", "›", "→"))
+
+        semantic = [(link, target) for link, target in candidates if is_next(link)]
+        if semantic:
+            return semantic[0][0]
+
+        current_page_values = parse_qs(urlparse(current_url).query).get("page", ["1"])
+        try:
+            current_page = int(current_page_values[0])
+        except (TypeError, ValueError):
+            current_page = 1
+        forward: list[tuple[int, Any]] = []
+        has_page_links = False
+        for link, target in candidates:
+            page_values = parse_qs(urlparse(target).query).get("page", [])
+            if not page_values:
+                continue
+            has_page_links = True
+            try:
+                page_number = int(page_values[0])
+            except ValueError:
+                continue
+            if page_number > current_page:
+                forward.append((page_number, link))
+        if forward:
+            return min(forward, key=lambda item: item[0])[1]
+        if has_page_links:
+            return None
+        return candidates[0][0]
 
     def _get_with_retry(self, url: str) -> httpx.Response:
         last_error: httpx.HTTPError | None = None
@@ -265,6 +323,9 @@ def synchronize(config: SourceConfig, extraction: Extraction, repository: Reposi
 
 def _synchronize_locked(config: SourceConfig, extraction: Extraction, repository: Repository) -> SyncSummary:
     started = time.monotonic()
+    configure_destination = getattr(repository, "configure_destination", None)
+    if callable(configure_destination):
+        configure_destination(config.name, config.destination_table)
     run_id = repository.begin_run(config.name)
     counts: dict[str, Any] = {"extracted": 0, "inserted": 0, "updated": 0, "unchanged": 0, "flagged_missing": 0}
     try:
@@ -304,7 +365,17 @@ def _synchronize_locked(config: SourceConfig, extraction: Extraction, repository
             LOGGER.exception("Failed to mark synchronization run as failed")
         raise SyncError(f"Synchronization failed for {config.name}: {exc}") from exc
     duration = time.monotonic() - started
-    LOGGER.info("sync_completed", extra={"source": config.name, **counts, "duration_seconds": duration})
+    LOGGER.info(
+        "sync_completed source=%s destination_table=%s extracted=%s inserted=%s updated=%s unchanged=%s flagged_missing=%s duration_seconds=%.3f",
+        config.name,
+        config.destination_table,
+        counts["extracted"],
+        counts["inserted"],
+        counts["updated"],
+        counts["unchanged"],
+        counts["flagged_missing"],
+        duration,
+    )
     return SyncSummary("succeeded", counts["extracted"], counts["inserted"], counts["updated"], counts["unchanged"], counts["flagged_missing"], duration)
 
 
@@ -334,6 +405,13 @@ def supabase_repository() -> Repository:
 class SupabaseRepository:
     def __init__(self, client: Any) -> None:
         self.client = client
+        self._destination_tables: dict[str, str] = {}
+
+    def configure_destination(self, source_name: str, table_name: str) -> None:
+        self._destination_tables[source_name] = table_name
+
+    def _destination(self, source_name: str) -> str:
+        return self._destination_tables.get(source_name, "scraped_records")
 
     def begin_run(self, source_name: str) -> str:
         self.client.table("source_state").upsert({"source_name": source_name, "last_attempted_sync": datetime.now(timezone.utc).isoformat()}, default_to_null=False).execute()
@@ -341,29 +419,33 @@ class SupabaseRepository:
         return str(result.data[0]["id"])
 
     def load_existing(self, source_name: str, source_ids: Sequence[str]) -> dict[str, str]:
+        table_name = self._destination(source_name)
         existing: dict[str, str] = {}
         for offset in range(0, len(source_ids), 500):
             batch = list(source_ids[offset : offset + 500])
             if not batch:
                 continue
-            result = self.client.table("scraped_records").select("source_id,content_hash").eq("source_name", source_name).in_("source_id", batch).execute()
+            result = self.client.table(table_name).select("source_id,content_hash").eq("source_name", source_name).in_("source_id", batch).execute()
             existing.update({str(row["source_id"]): str(row["content_hash"]) for row in result.data})
         return existing
 
     def active_count(self, source_name: str) -> int:
-        result = self.client.table("scraped_records").select("id", count="exact").eq("source_name", source_name).eq("is_active", True).limit(1).execute()
+        table_name = self._destination(source_name)
+        result = self.client.table(table_name).select("id", count="exact").eq("source_name", source_name).eq("is_active", True).limit(1).execute()
         return int(result.count or 0)
 
     def upsert(self, rows: Sequence[dict[str, Any]]) -> None:
         if rows:
-            self.client.table("scraped_records").upsert(list(rows), on_conflict="source_name,source_id", default_to_null=False).execute()
+            table_name = self._destination(str(rows[0]["source_name"]))
+            self.client.table(table_name).upsert(list(rows), on_conflict="source_name,source_id", default_to_null=False).execute()
 
     def finish_run(self, run_id: str, status: str, counts: Mapping[str, Any], error: str | None = None) -> None:
         self.client.table("sync_runs").update({**dict(counts), "status": status, "completed_at": datetime.now(timezone.utc).isoformat(), "error_message": error}).eq("id", run_id).execute()
 
     def reconcile(self, source_name: str, seen_ids: Sequence[str], missing_runs: int) -> int:
         # The SQL function performs absence tracking and soft-deactivation atomically.
-        result = self.client.rpc("reconcile_scraped_records", {"p_source_name": source_name, "p_seen_ids": list(seen_ids), "p_missing_runs": missing_runs}).execute()
+        table_name = self._destination(source_name)
+        result = self.client.rpc("reconcile_scraped_records", {"p_table_name": table_name, "p_source_name": source_name, "p_seen_ids": list(seen_ids), "p_missing_runs": missing_runs}).execute()
         return int(result.data or 0)
 
     def update_source_state(self, source_name: str, checkpoint: Mapping[str, Any]) -> None:
@@ -380,17 +462,22 @@ def run_source(config: SourceConfig, repository: Repository) -> SyncSummary:
 
 
 def run_polling(configs: Sequence[SourceConfig], repository: Repository, stop: threading.Event) -> None:
+    next_run = {config.name: time.monotonic() for config in configs}
     while not stop.is_set():
-        cycle_start = time.monotonic()
         for config in configs:
             if stop.is_set():
                 break
+            if time.monotonic() < next_run[config.name]:
+                continue
             try:
                 run_source(config, repository)
             except Exception:
                 LOGGER.exception("sync_failed", extra={"source": config.name})
-        delay = min((config.poll_seconds for config in configs), default=3600) - (time.monotonic() - cycle_start)
-        stop.wait(max(0, delay))
+            next_run[config.name] = time.monotonic() + config.poll_hours * 3600
+        if stop.is_set():
+            break
+        next_due = min(next_run.values(), default=time.monotonic() + 3600)
+        stop.wait(max(0, next_due - time.monotonic()))
 
 
 def main() -> int:
@@ -416,7 +503,7 @@ def main() -> int:
         run_polling(configs, repository, stop)
         return 0
     except (ScraperError, ValidationError) as exc:
-        LOGGER.error("scraper_stopped", extra={"error": str(exc)})
+        LOGGER.error("scraper_stopped: %s", exc)
         return 1
 
 
